@@ -1,3 +1,4 @@
+import sqlite3
 from unittest.mock import Mock
 
 import pytest
@@ -7,6 +8,13 @@ from google.genai.errors import APIError
 
 from app import main
 from app.agent.models import ExecutionReport, ExpectedOutput, TaskState, TaskStatus
+
+
+@pytest.fixture(autouse=True)
+def use_temporary_history_database(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        main.task_history, "HISTORY_DB_PATH", tmp_path / "history.sqlite3"
+    )
 
 
 def test_chat_endpoint_keeps_existing_response_shape(monkeypatch):
@@ -131,6 +139,97 @@ def test_api_rejects_non_loopback_clients(monkeypatch):
     assert response.status_code == 403
     assert response.json() == {"detail": "Local access only."}
     ask.assert_not_called()
+
+
+def test_completed_autonomous_run_is_saved_after_redaction(monkeypatch):
+    secret_objective = "Summarize API_KEY=objective-secret"
+    report = ExecutionReport(
+        secret_objective,
+        [
+            TaskState(
+                "summarize",
+                "Summarize credentials",
+                status=TaskStatus.UNVERIFIED,
+                output="password=task-secret",
+            )
+        ],
+        TaskStatus.UNVERIFIED,
+    )
+    monkeypatch.setattr(main, "run_autonomous", Mock(return_value=report))
+
+    response = main.autonomous(main.AutonomousRequest(objective=secret_objective))
+    history = main.task_history.list_runs()
+
+    assert len(history) == 1
+    assert history[0]["run_id"]
+    assert history[0]["timestamp"]
+    assert history[0]["status"] == "unverified"
+    assert history[0]["report"] == response
+    assert "objective-secret" not in str(history)
+    assert "task-secret" not in str(history)
+
+
+def test_history_endpoint_applies_default_and_maximum_limits(monkeypatch):
+    records = [{"run_id": str(index)} for index in range(25)]
+    list_runs = Mock(return_value=records)
+    monkeypatch.setattr(main.task_history, "list_runs", list_runs)
+    client = TestClient(main.app, client=("127.0.0.1", 12_345))
+
+    default_response = client.get("/history")
+    max_response = client.get("/history?limit=100")
+    too_many_response = client.get("/history?limit=101")
+
+    assert default_response.status_code == 200
+    assert list_runs.call_args_list[0].args == (20,)
+    assert max_response.status_code == 200
+    assert list_runs.call_args_list[1].args == (100,)
+    assert too_many_response.status_code == 422
+    assert list_runs.call_count == 2
+
+
+def test_history_endpoint_returns_empty_without_creating_storage(monkeypatch, tmp_path):
+    database = tmp_path / "missing" / "history.sqlite3"
+    monkeypatch.setattr(main.task_history, "HISTORY_DB_PATH", database)
+    client = TestClient(main.app, client=("127.0.0.1", 12_345))
+
+    response = client.get("/history")
+
+    assert response.status_code == 200
+    assert response.json() == {"runs": []}
+    assert not database.parent.exists()
+    assert not database.exists()
+
+
+def test_autonomous_report_survives_history_persistence_failure(
+    monkeypatch, caplog
+):
+    report = ExecutionReport(
+        "Create report",
+        [
+            TaskState(
+                "create",
+                "Create report",
+                status=TaskStatus.SUCCEEDED,
+                acceptance_status=TaskStatus.SUCCEEDED,
+            )
+        ],
+        TaskStatus.SUCCEEDED,
+    )
+    run = Mock(return_value=report)
+    monkeypatch.setattr(main, "run_autonomous", run)
+    monkeypatch.setattr(
+        main.task_history,
+        "save_run",
+        Mock(side_effect=sqlite3.OperationalError("database locked")),
+    )
+
+    response = main.autonomous(main.AutonomousRequest(objective="Create report"))
+
+    assert response["status"] == TaskStatus.SUCCEEDED
+    assert "persistence_warning" in response
+    assert "could not be saved" in response["persistence_warning"]
+    assert "could not be saved" in caplog.text
+    run.assert_called_once()
 
 
 def test_autonomous_endpoint_hides_invalid_plan_details(monkeypatch):

@@ -1,13 +1,16 @@
 
+import logging
+import sqlite3
 from dataclasses import asdict
 from ipaddress import ip_address
 from typing import Self
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from google.genai.errors import APIError
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.agent import history as task_history
 from app.agent.agent import ask_agent
 from app.agent.execution import run_autonomous
 from app.agent.models import ExpectedOutput, TaskStatus
@@ -15,6 +18,7 @@ from app.agent.planning import InvalidPlanError
 from app.agent.redaction import redact_value
 
 app = FastAPI(title="DevPilot AI")
+logger = logging.getLogger(__name__)
 
 
 @app.middleware("http")
@@ -141,4 +145,25 @@ def autonomous(request: AutonomousRequest):
         task["status"] is TaskStatus.UNVERIFIED for task in response["tasks"]
     ):
         response["status"] = TaskStatus.UNVERIFIED
-    return redact_value(response)
+    sanitized_response = redact_value(response)
+    try:
+        task_history.save_run(
+            sanitized_response["objective"],
+            str(sanitized_response["status"]),
+            sanitized_response,
+        )
+    except (OSError, sqlite3.Error):
+        warning = "Autonomous execution completed, but the run could not be saved to history."
+        logger.warning(warning)
+        sanitized_response["persistence_warning"] = warning
+    return sanitized_response
+
+
+@app.get("/history")
+def get_history(limit: int = Query(default=20, ge=1, le=100)):
+    try:
+        return {"runs": task_history.list_runs(limit)}
+    except (OSError, sqlite3.Error):
+        raise HTTPException(
+            status_code=500, detail="Task history is temporarily unavailable."
+        ) from None

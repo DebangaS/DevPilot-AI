@@ -131,6 +131,9 @@ def test_workspace_credentials_are_not_returned_in_autonomous_report(
     monkeypatch, tmp_path
 ):
     monkeypatch.setattr(filesystem, "WORKSPACE", tmp_path)
+    monkeypatch.setattr(
+        main.task_history, "HISTORY_DB_PATH", tmp_path / "history.sqlite3"
+    )
     credential = "AIzaSyB123456789012345678901234567890123"
     file_content = f"Status: complete\nGEMINI_API_KEY={credential}\npassword=hunter2"
     write_file("report.txt", file_content)

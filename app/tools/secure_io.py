@@ -16,6 +16,9 @@ import errno
 import os
 import stat
 import struct
+from collections.abc import Iterator
+from contextlib import contextmanager
+from itertools import pairwise
 from pathlib import Path, PureWindowsPath
 
 
@@ -25,6 +28,189 @@ class UnsafeWorkspacePathError(ValueError):
 
 class OverwriteAuthorizationError(PermissionError):
     """An existing file cannot be overwritten without an explicit grant."""
+
+
+@contextmanager
+def hold_regular_file(
+    root: Path,
+    relative_path: str,
+    *,
+    create: bool = False,
+) -> Iterator[None]:
+    """Hold a verified regular-file handle while another API opens its path.
+
+    On Windows the held handles deny delete sharing, preventing reparse-point
+    replacement between validation and a path-based consumer opening the file.
+    """
+    components = tuple(relative_path.split("/"))
+    if not components or any(
+        not component or component in {".", ".."} or "\\" in component
+        for component in components
+    ):
+        raise UnsafeWorkspacePathError("Invalid secure file path.")
+
+    if os.name == "nt":
+        api, handles = _windows_parent(root, components[:-1], create=create)
+        target = None
+        try:
+            try:
+                target = _windows_open_relative(
+                    api,
+                    handles[-1],
+                    components[-1],
+                    directory=False,
+                    disposition=1,
+                    write_access=create,
+                )
+            except FileNotFoundError:
+                if not create:
+                    raise
+                target = _windows_open_relative(
+                    api,
+                    handles[-1],
+                    components[-1],
+                    directory=False,
+                    disposition=2,
+                    write_access=True,
+                )
+            _windows_check_regular_file(api, target)
+            yield
+        finally:
+            if target is not None:
+                _windows_close(api, [target])
+            _windows_close(api, handles)
+        return
+
+    if (
+        not hasattr(os, "O_NOFOLLOW")
+        or not hasattr(os, "O_DIRECTORY")
+        or not hasattr(os, "geteuid")
+    ):
+        raise UnsafeWorkspacePathError(
+            "Secure task history requires no-follow directory handles."
+        )
+
+    descriptors = _posix_root_chain(root, create=False)
+    descriptor = None
+    try:
+        for parent, child in pairwise(descriptors):
+            _posix_check_entry_permissions(parent, os.fstat(child))
+
+        effective_uid = _posix_effective_uid()
+        directory_flag = int(vars(os)["O_DIRECTORY"])
+        directory_components = components[:-1]
+        for index, component in enumerate(directory_components):
+            is_storage_directory = index == len(directory_components) - 1
+            parent = descriptors[-1]
+            _posix_check_entry_permissions(parent, None)
+            flags = os.O_RDONLY | directory_flag | os.O_NOFOLLOW
+            try:
+                child = os.open(component, flags, dir_fd=parent)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(component, 0o700, dir_fd=parent)
+                except FileExistsError:
+                    pass
+                child = os.open(component, flags, dir_fd=parent)
+            except OSError as error:
+                _raise_no_follow_error(error)
+                raise
+
+            child_info = _posix_fstat_or_close(child)
+            try:
+                _posix_check_entry_permissions(parent, child_info)
+                if not stat.S_ISDIR(child_info.st_mode) or child_info.st_uid != effective_uid:
+                    raise UnsafeWorkspacePathError(
+                        "Task history directories must be owned by the service user."
+                    )
+                if is_storage_directory and child_info.st_mode & (
+                    stat.S_IWGRP | stat.S_IWOTH
+                ):
+                    raise UnsafeWorkspacePathError(
+                        "Task history directories cannot be group- or world-writable."
+                    )
+                if is_storage_directory and not create and child_info.st_mode & 0o077:
+                    raise UnsafeWorkspacePathError(
+                        "Read-only task history requires a private storage directory."
+                    )
+                if create and is_storage_directory:
+                    os.fchmod(child, 0o700)
+            except Exception:
+                os.close(child)
+                raise
+            descriptors.append(child)
+
+        parent = descriptors[-1]
+        flags = os.O_RDWR if create else os.O_RDONLY
+        flags |= os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        if create:
+            flags |= os.O_CREAT
+        try:
+            descriptor = os.open(
+                components[-1], flags, 0o600, dir_fd=parent
+            )
+        except OSError as error:
+            _raise_no_follow_error(error)
+            raise
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != effective_uid
+        ):
+            raise UnsafeWorkspacePathError(
+                "Task history requires a service-owned regular file without hard links."
+            )
+        if create:
+            if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                raise UnsafeWorkspacePathError(
+                    "Task history files cannot be group- or world-writable."
+                )
+            os.fchmod(descriptor, 0o600)
+        elif info.st_mode & 0o077:
+            raise UnsafeWorkspacePathError(
+                "Task history files must not be accessible to group or other users."
+            )
+        yield
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        _close_fds(descriptors)
+
+
+def _posix_check_entry_permissions(parent_fd: int, child_info) -> None:
+    """Ensure untrusted UIDs cannot replace a directory entry in ``parent_fd``."""
+    parent_info = os.fstat(parent_fd)
+    effective_uid = _posix_effective_uid()
+    trusted_owners = {effective_uid, 0}  # Service UID and root-owned system directories.
+    if parent_info.st_uid not in trusted_owners:
+        raise UnsafeWorkspacePathError(
+            "Task history path has an ancestor owned by an untrusted user."
+        )
+
+    other_write = parent_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    if not other_write:
+        return
+    sticky = parent_info.st_mode & stat.S_ISVTX
+    if not sticky:
+        raise UnsafeWorkspacePathError(
+            "Task history path has a parent writable by untrusted users."
+        )
+    if child_info is not None and child_info.st_uid not in trusted_owners:
+        raise UnsafeWorkspacePathError(
+            "Sticky parent does not protect an entry owned by a trusted UID."
+        )
+
+
+def _posix_effective_uid() -> int:
+    effective_uid = vars(os).get("geteuid")
+    if not callable(effective_uid):
+        raise UnsafeWorkspacePathError(
+            "Secure task history requires POSIX effective-user ownership checks."
+        )
+    return int(effective_uid())
 
 
 def _posix_root_chain(root: Path, create: bool) -> list[int]:
@@ -48,7 +234,7 @@ def _posix_root_chain(root: Path, create: bool) -> list[int]:
                         "Workspace contains a symlink or non-directory component."
                     ) from error
                 raise
-            if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            if not stat.S_ISDIR(_posix_fstat_or_close(descriptor).st_mode):
                 os.close(descriptor)
                 raise UnsafeWorkspacePathError("Workspace component is not a directory.")
             descriptors.append(descriptor)
@@ -64,6 +250,18 @@ def _close_fds(descriptors: list[int]) -> None:
             os.close(descriptor)
         except OSError:
             pass
+
+
+def _posix_fstat_or_close(descriptor: int) -> os.stat_result:
+    """Close a newly opened descriptor if inspecting it fails."""
+    try:
+        return os.fstat(descriptor)
+    except Exception:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        raise
 
 
 def _posix_walk_directories(
@@ -392,13 +590,19 @@ def _windows_open_directory_path(
             ctypes_module.get_last_error(),
             "Unable to securely open workspace directory.",
         )
-    info = _windows_file_info(handle)
-    if not info.dwFileAttributes & 0x10 or info.dwFileAttributes & 0x400:
+    try:
+        info = _windows_file_info(handle)
+        if not info.dwFileAttributes & 0x10 or info.dwFileAttributes & 0x400:
+            raise UnsafeWorkspacePathError(
+                "Workspace directory is a reparse point or not a directory."
+            )
+        if not _same_windows_path(_windows_final_path(api, handle), path):
+            raise UnsafeWorkspacePathError(
+                "Workspace directory resolved outside its configured path."
+            )
+    except Exception:
         kernel32.CloseHandle(handle)
-        raise UnsafeWorkspacePathError("Workspace directory is a reparse point or not a directory.")
-    if not _same_windows_path(_windows_final_path(api, handle), path):
-        kernel32.CloseHandle(handle)
-        raise UnsafeWorkspacePathError("Workspace directory resolved outside its configured path.")
+        raise
     return handle
 
 
@@ -549,10 +753,15 @@ def _windows_open_directory(
                 disposition=1,
                 write_access=grant_child_creation,
             )
-    info = _windows_file_info(handle)
-    if not info.dwFileAttributes & 0x10 or info.dwFileAttributes & 0x400:
+    try:
+        info = _windows_file_info(handle)
+        if not info.dwFileAttributes & 0x10 or info.dwFileAttributes & 0x400:
+            raise UnsafeWorkspacePathError(
+                "Workspace directory contains a reparse point."
+            )
+    except Exception:
         _windows_close(api, [handle])
-        raise UnsafeWorkspacePathError("Workspace directory contains a reparse point.")
+        raise
     return handle
 
 

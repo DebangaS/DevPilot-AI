@@ -14,3 +14,7 @@ __pycache__/
 
 # Runtime workspace
 workspace/
+
+# Local autonomous task history
+/.devpilot/task_history.sqlite3
+/.devpilot/task_history.sqlite3-*
