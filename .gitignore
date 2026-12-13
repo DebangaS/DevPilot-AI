@@ -1,6 +1,16 @@
-.venv/
-__pycache__/
+# Environment
 .env
-*.pyc
-chroma_db/
+.venv/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Testing and linting
 .pytest_cache/
+.pytest_tmp/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime workspace
+workspace/
